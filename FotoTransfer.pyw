@@ -28,7 +28,7 @@ from urllib.parse import parse_qs, urlparse
 
 PORT = 8765
 NAME = "FotoTransfer"
-VERSION = "2.2"
+VERSION = "2.3"
 WINDOWS = sys.platform == "win32"
 
 # pythonw.exe hat keine Konsole – Ausgaben dürfen dann nicht abstürzen
@@ -1287,12 +1287,30 @@ class Handler(BaseHTTPRequestHandler):
                 rest -= len(b)
                 yield b
 
+    def abbrechen(self):
+        """Verbindung ohne Antwort abbrechen. Der iPhone-Kurzbefehl stoppt dann mit einer Fehlermeldung,
+        statt weiterzumachen – so wird ein nicht gespeichertes Foto nie als erledigt verschoben."""
+        self.close_connection = True
+        import struct
+        try:          # sofort hart schließen (Windows: LINGER aus zwei 16-Bit-Werten, sonst zwei int)
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                       struct.pack("HH" if WINDOWS else "ii", 1, 0))
+        except OSError:
+            pass
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
     def do_POST(self):
         pfad = urlparse(self.path).path
         if pfad in ("/einstellung", "/ordner", "/deinstallieren", "/schluessel", "/update", "/speicherort"):
             return self.steuerung(pfad)
-        if pfad != "/foto" or not self.key_ok():
+        if pfad != "/foto":
             return self.text(403, "nein")
+        if not self.key_ok():
+            log("Foto mit falschem Schlüssel abgelehnt")
+            return self.abbrechen()
         STATUS["letztes"] = time.time()
         teil = APP / f"empfang-{threading.get_ident()}-{secrets.token_hex(4)}.teil"
         try:
@@ -1351,7 +1369,7 @@ class Handler(BaseHTTPRequestHandler):
                 teil.unlink()
             except OSError:
                 pass
-            return self.text(500, "nein")
+            return self.abbrechen()
 
 
 # ---------- Einrichtung (Windows) ----------
