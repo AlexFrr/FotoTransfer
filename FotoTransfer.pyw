@@ -28,7 +28,7 @@ from urllib.parse import parse_qs, urlparse
 
 PORT = 8765
 NAME = "FotoTransfer"
-VERSION = "2.1"
+VERSION = "2.2"
 WINDOWS = sys.platform == "win32"
 
 # pythonw.exe hat keine Konsole – Ausgaben dürfen dann nicht abstürzen
@@ -702,6 +702,10 @@ def _symbol_innen(u, v):
 
 
 def symbol_png(n):
+    return _png(n, n, symbol_rgba(n))
+
+
+def symbol_rgba(n):
     rgba = bytearray(n * n * 4)
     ss = 4 if n <= 64 else 2
     r = 0.22
@@ -725,12 +729,33 @@ def symbol_png(n):
             i = (y * n + x) * 4
             rgba[i:i + 4] = bytes((round(br + (255 - br) * w), round(bg + (255 - bg) * w),
                                    round(bb + (255 - bb) * w), round(255 * a)))
-    return _png(n, n, rgba)
+    return rgba
 
 
-def symbol_ico(groessen=(16, 24, 32, 48, 64, 256)):
+def _ico_bitmap(n):
+    """Klassisches Windows-Icon-Bild (32 Bit BGRA + Maske) – das lesen alle Teile von Windows, auch die Taskleiste."""
     import struct
-    bilder = [symbol_png(g) for g in groessen]
+    rgba = symbol_rgba(n)
+    kopf = struct.pack("<IiiHHIIiiII", 40, n, 2 * n, 1, 32, 0, 0, 0, 0, 0, 0)
+    pixel = bytearray()
+    for y in range(n - 1, -1, -1):                       # von unten nach oben
+        for x in range(n):
+            i = (y * n + x) * 4
+            pixel += bytes((rgba[i + 2], rgba[i + 1], rgba[i], rgba[i + 3]))
+    zeile = ((n + 31) // 32) * 4
+    maske = bytearray()
+    for y in range(n - 1, -1, -1):
+        bits = bytearray(zeile)
+        for x in range(n):
+            if rgba[(y * n + x) * 4 + 3] == 0:             # durchsichtig
+                bits[x // 8] |= 0x80 >> (x % 8)
+        maske += bits
+    return kopf + bytes(pixel) + bytes(maske)
+
+
+def symbol_ico(groessen=(16, 20, 24, 32, 40, 48, 64, 256)):
+    import struct
+    bilder = [symbol_png(g) if g >= 256 else _ico_bitmap(g) for g in groessen]
     kopf = struct.pack("<HHH", 0, 1, len(bilder))
     eintraege, daten = b"", b""
     versatz = 6 + 16 * len(bilder)
@@ -2146,6 +2171,38 @@ def fenster_schliessen():
 INSTALL_DATEI = APP / "installierte-version.txt"
 
 
+def pins_reparieren():
+    """An die Taskleiste/Start angeheftete FotoTransfer-Verknüpfungen auf das richtige Symbol setzen
+    und den Symbol-Zwischenspeicher von Windows auffrischen (sonst bleibt ein leeres Symbol stehen)."""
+    if not WINDOWS:
+        return
+    basis = Path(os.environ.get("APPDATA") or "") / "Microsoft" / "Internet Explorer" / "Quick Launch" / "User Pinned"
+    ps = ("$s = New-Object -ComObject WScript.Shell; "
+          "Get-ChildItem -LiteralPath $env:FT_PINS -Filter *.lnk -Recurse -ErrorAction SilentlyContinue | "
+          "ForEach-Object { $l = $s.CreateShortcut($_.FullName); "
+          "if ($l.Arguments -like '*FotoTransfer*' -or $_.BaseName -eq 'FotoTransfer') { "
+          "$l.IconLocation = $env:FT_ICON + ',0'; $l.Save(); Write-Output $_.FullName } }")
+    gefunden = []
+    if basis.is_dir():
+        try:
+            r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                                "-Command", ps], env=dict(os.environ, FT_PINS=str(basis), FT_ICON=str(ICON_DATEI)),
+                               timeout=60, capture_output=True, text=True, creationflags=0x08000000)
+            gefunden = [Path(z.strip()) for z in r.stdout.splitlines() if z.strip()]
+        except Exception as e:
+            log(f"Angeheftete Symbole: {e!r}")
+    for link in gefunden:
+        verknuepfung_app_id(link)
+    if gefunden:
+        log(f"{len(gefunden)} angeheftete Verknüpfung(en) repariert")
+    ie4 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "ie4uinit.exe"
+    if ie4.is_file():
+        try:
+            subprocess.run([str(ie4), "-show"], timeout=60, capture_output=True, creationflags=0x08000000)
+        except Exception as e:
+            log(f"Symbol-Zwischenspeicher: {e!r}")
+
+
 def installation_aktualisieren(neu=False):
     """Symbol, Registry und Verknüpfungen auf den Stand dieser Version bringen.
     Läuft bei der Installation und nach jedem Update einmal (so kommen auch solche Änderungen per Update an)."""
@@ -2191,6 +2248,7 @@ def installation_aktualisieren(neu=False):
             alles_ok = False
     if neu and not verknuepfung(desktop_ordner() / "Handy-Fotos.lnk", FOTOS, beschreibung="Fotos vom iPhone"):
         alles_ok = False
+    pins_reparieren()
     try:
         INSTALL_DATEI.write_text(VERSION, encoding="utf-8")
     except OSError:
