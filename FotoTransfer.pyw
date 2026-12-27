@@ -28,7 +28,7 @@ from urllib.parse import parse_qs, urlparse
 
 PORT = 8765
 NAME = "FotoTransfer"
-VERSION = "2.3"
+VERSION = "2.4"
 WINDOWS = sys.platform == "win32"
 
 # pythonw.exe hat keine Konsole – Ausgaben dürfen dann nicht abstürzen
@@ -786,14 +786,18 @@ def wachhalter():
     if not WINDOWS:
         return
     import ctypes
-    ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+    ES_CONTINUOUS, ES_SYSTEM_REQUIRED, ES_DISPLAY_REQUIRED = 0x80000000, 0x00000001, 0x00000002
     wach = False
     while True:
-        aktiv = time.time() - STATUS["letztes"] < 180
+        # 10 Minuten nach dem letzten Foto wach bleiben – das iPhone macht Pausen, während es Originale
+        # aus der iCloud lädt. Auch der Bildschirm bleibt an: Bei vielen Laptops schläft sonst das WLAN ein,
+        # und das iPhone bekommt einen Timeout.
+        aktiv = time.time() - STATUS["letztes"] < 600
         if aktiv != wach:
             ctypes.windll.kernel32.SetThreadExecutionState(
-                ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if aktiv else 0))
+                ES_CONTINUOUS | ((ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) if aktiv else 0))
             wach = aktiv
+            log("Laptop bleibt wach (Übertragung läuft)" if aktiv else "Wachhalten beendet")
         time.sleep(10)
 
 
@@ -1117,6 +1121,7 @@ $('kopieren').onclick=function(){const b=this;
 
 class Handler(BaseHTTPRequestHandler):
     server_version = NAME
+    timeout = 180          # hängende Verbindung nach 3 Minuten aufgeben (sonst bleibt ein Thread ewig stehen)
 
     def log_message(self, *a):
         pass
@@ -1312,6 +1317,8 @@ class Handler(BaseHTTPRequestHandler):
             log("Foto mit falschem Schlüssel abgelehnt")
             return self.abbrechen()
         STATUS["letztes"] = time.time()
+        angekuendigt = self.headers.get("Content-Length") or "chunked"
+        log(f"Empfang beginnt von {self.client_address[0]} ({angekuendigt} Bytes angekündigt)")
         teil = APP / f"empfang-{threading.get_ident()}-{secrets.token_hex(4)}.teil"
         try:
             h = hashlib.sha256()
