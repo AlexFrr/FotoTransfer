@@ -28,7 +28,7 @@ from urllib.parse import parse_qs, urlparse
 
 PORT = 8765
 NAME = "FotoTransfer"
-VERSION = "2.4"
+VERSION = "2.5"
 WINDOWS = sys.platform == "win32"
 
 # pythonw.exe hat keine Konsole – Ausgaben dürfen dann nicht abstürzen
@@ -810,7 +810,8 @@ UPDATE_BASIS = os.environ.get("FOTOTRANSFER_UPDATE_URL",
                               "https://raw.githubusercontent.com/AlexFrr/FotoTransfer/main/")
 UPDATE_ALLE_STUNDEN = 6
 UPDATE_RUHE = int(os.environ.get("FOTOTRANSFER_UPDATE_RUHE", "120"))   # Sekunden ohne Übertragung vorm Update
-UPDATE = {"text": "Noch nicht geprüft", "neustart": False, "neu": None, "lock": threading.Lock()}
+UPDATE = {"text": "Noch nicht geprüft", "neustart": False, "neu": None, "verfuegbar": None,
+          "lock": threading.Lock()}
 FEHL_DATEI = APP / "update-fehlgeschlagen.txt"
 
 
@@ -881,8 +882,10 @@ def update_lauf(installieren=True):
         jetzt = time.strftime("%d.%m. %H:%M")
         if ergebnis is None:
             UPDATE["text"] = f"Aktuell (geprüft {jetzt})"
+            UPDATE["verfuegbar"] = None
         else:
             neu, code = ergebnis
+            UPDATE["verfuegbar"] = neu
             if not installieren or Path(__file__).resolve() != PROGRAMM.resolve():
                 UPDATE["text"] = f"Update {neu} verfügbar"
             else:
@@ -897,7 +900,7 @@ def update_lauf(installieren=True):
 
 
 def update_schleife():
-    time.sleep(90)                                   # erst nach dem Hochfahren
+    time.sleep(30)                                   # kurz nach dem Start einmal prüfen, dann alle 6 Stunden
     while not UPDATE["neustart"]:
         update_lauf()
         for _ in range(UPDATE_ALLE_STUNDEN * 360):
@@ -1214,8 +1217,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.text(500, "Fehler")
             return self.senden(200, json.dumps({"schluessel": k}), "application/json")
         if pfad == "/update":
-            text = update_lauf()
-            return self.senden(200, json.dumps({"text": text}), "application/json")
+            try:
+                installieren = bool(json.loads(body or b"{}").get("installieren", True))
+            except (ValueError, AttributeError):
+                installieren = True
+            text = update_lauf(installieren)
+            return self.senden(200, json.dumps({"text": text, "neu": UPDATE["verfuegbar"]}), "application/json")
         if pfad == "/deinstallieren":
             self.text(200, "ok")
             programm_starten(["--deinstallieren"])
@@ -1711,7 +1718,7 @@ class Programmfenster:
         self.qr_text = None
 
         root = self.root = tk.Tk()
-        root.title("FotoTransfer")
+        root.title(f"FotoTransfer {VERSION}")
         root.geometry("660x640")
         root.minsize(600, 560)
         try:
@@ -1832,28 +1839,28 @@ class Programmfenster:
             side="left")
         ttk.Button(kn, text="Zurück zum Standard", command=lambda: self.schluessel_aendern("standard")).pack(
             side="left", padx=(6, 0))
-        up = ttk.Frame(self.klapp)
-        up.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(14, 0))
-        self.update_text = ttk.Label(up, text=f"Version {VERSION}", style="Klein.TLabel")
-        self.update_text.pack(side="left")
-        self.update_knopf = ttk.Button(up, text="Nach Updates suchen", command=self.update_suchen)
-        self.update_knopf.pack(side="right")
         self.offen = False
 
         # Fußzeile
         fuss = ttk.Frame(aussen)
         fuss.grid(row=4, column=0, sticky="ew", pady=(12, 0))
         fuss.columnconfigure(0, weight=1)
+        self.update_text = ttk.Label(fuss, text=f"Version {VERSION}", style="Klein.TLabel")
+        self.update_text.grid(row=0, column=0, sticky="w")
+        self.update_knopf = ttk.Button(fuss, text="Nach Updates suchen", command=self.update_suchen)
+        self.update_knopf.grid(row=0, column=1, sticky="e")
         ttk.Label(fuss, style="Klein.TLabel", wraplength=440, justify="left",
                   text="Fenster schließen? Kein Problem – der Empfang läuft im Hintergrund weiter "
-                       "und startet automatisch mit Windows.").grid(row=0, column=0, sticky="w")
-        ttk.Button(fuss, text="Deinstallieren …", command=self.deinstallieren).grid(row=0, column=1, sticky="e")
+                       "und startet automatisch mit Windows.").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        ttk.Button(fuss, text="Deinstallieren …", command=self.deinstallieren).grid(row=1, column=1, sticky="e",
+                                                                                    pady=(8, 0))
 
         root.protocol("WM_DELETE_WINDOW", self.schliessen)
         threading.Thread(target=self._abfrage_schleife, daemon=True).start()
         threading.Thread(target=self._sperre_schleife, daemon=True).start()
         root.after(150, self._queue_lesen)
         root.after(200, self.nach_vorn)
+        root.after(1500, lambda: self.update_suchen(automatisch=True))   # beim Start gleich nach Updates sehen
         self.hwnd = None
         if WINDOWS:
             root.after(300, self._app_id_setzen)
@@ -1902,8 +1909,7 @@ class Programmfenster:
                 elif art == "haken":
                     self.haken_ergebnis(*wert)
                 elif art == "update":
-                    self.update_knopf.configure(state="normal")
-                    self.update_text.configure(text=f"Version {VERSION} · Updates: {wert}")
+                    self.update_ergebnis(*wert)
                 elif art == "schluessel":
                     self.schluessel_ergebnis(*wert)
                 elif art == "speicherort":
@@ -1968,7 +1974,8 @@ class Programmfenster:
                 text=f"Das iPhone findet diesen Laptop im WLAN unter „fototransfer.local“ – auch wenn sich "
                      f"die Adresse ändert (gerade: {d['ip']}).")
         if "version" in d:
-            self.update_text.configure(text=f"Version {d['version']} · Updates: {d.get('update', '')}")
+            if str(self.update_knopf.cget("state")) != "disabled":
+                self.update_text.configure(text=f"Version {d['version']} · Updates: {d.get('update', '')}")
             if d["version"] != VERSION and not self.ende:
                 log(f"Fenster: Empfang läuft jetzt mit Version {d['version']} – öffne Fenster neu")
                 self.schliessen()
@@ -2048,18 +2055,47 @@ class Programmfenster:
                                      f"beiden Aktionen „Inhalte von URL abrufen“ das Ende der Adresse auf\n\n"
                                      f"?k={k}\n\nändern.", parent=self.root)
 
-    def update_suchen(self):
+    def update_suchen(self, automatisch=False):
+        """Nach Updates sehen und, wenn es eins gibt, fragen. Beim Start automatisch, sonst per Knopf."""
+        if str(self.update_knopf.cget("state")) == "disabled":
+            return
         self.update_knopf.configure(state="disabled")
-        self.update_text.configure(text="Suche nach Updates …")
+        self.update_text.configure(text=f"Version {VERSION} · Suche nach Updates …")
 
         def suchen():
-            code, inhalt = server_anfrage("/update", b"{}", zeit=90)
+            code, inhalt = server_anfrage("/update", json.dumps({"installieren": False}).encode(), zeit=90)
             try:
-                text = json.loads(inhalt)["text"] if code == 200 else "Prüfung nicht möglich – läuft der Empfang?"
-            except (ValueError, KeyError):
-                text = "Prüfung nicht möglich"
-            self.queue.put(("update", text))
+                d = json.loads(inhalt) if code == 200 else {"text": "Prüfung nicht möglich – läuft der Empfang?"}
+            except ValueError:
+                d = {"text": "Prüfung nicht möglich"}
+            self.queue.put(("update", (d, automatisch)))
         threading.Thread(target=suchen, daemon=True).start()
+
+    def update_ergebnis(self, d, automatisch):
+        self.update_knopf.configure(state="normal")
+        self.update_text.configure(text=f"Version {VERSION} · Updates: {d.get('text', '')}")
+        neu = d.get("neu")
+        if not neu:
+            if not automatisch:
+                self.messagebox.showinfo("FotoTransfer", f"Du hast die neueste Version ({VERSION}).\n\n"
+                                         f"{d.get('text', '')}", parent=self.root)
+            return
+        if not self.messagebox.askyesno("FotoTransfer", f"Es gibt ein Update: Version {neu}\n"
+                                        f"(installiert ist {VERSION}).\n\nJetzt aktualisieren? Das dauert nur "
+                                        "ein paar Sekunden, Fotos und Einstellungen bleiben erhalten.",
+                                        parent=self.root):
+            return
+        self.update_knopf.configure(state="disabled")
+        self.update_text.configure(text=f"Version {VERSION} · Update auf {neu} wird installiert …")
+
+        def installieren():
+            code, inhalt = server_anfrage("/update", json.dumps({"installieren": True}).encode(), zeit=90)
+            try:
+                text = json.loads(inhalt)["text"] if code == 200 else "Update nicht möglich – läuft der Empfang?"
+            except (ValueError, KeyError):
+                text = "Update nicht möglich"
+            self.queue.put(("update", ({"text": text}, True)))
+        threading.Thread(target=installieren, daemon=True).start()
 
     def _app_id_setzen(self):
         try:
