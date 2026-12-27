@@ -28,7 +28,7 @@ from urllib.parse import parse_qs, urlparse
 
 PORT = 8765
 NAME = "FotoTransfer"
-VERSION = "2.5"
+VERSION = "2.6"
 WINDOWS = sys.platform == "win32"
 
 # pythonw.exe hat keine Konsole – Ausgaben dürfen dann nicht abstürzen
@@ -418,13 +418,23 @@ def datum_finden(puffer):
     return None
 
 
+_naechste_nummer = {}
+
+
 def freier_pfad(stamm, end):
-    n = 0
-    while True:
+    """Freien Dateinamen finden – schnell, egal wie viele Fotos schon im Ordner liegen."""
+    schluessel = stamm + end
+    n = _naechste_nummer.get(schluessel, 0)
+    for _ in range(20):
         p = FOTOS / (stamm + (f" ({n})" if n else "") + end)
         if not p.exists():
+            _naechste_nummer[schluessel] = n + 1
             return p
         n += 1
+    while True:                       # viele gleiche Namen: Zufallsnummer statt alle durchzuprobieren
+        p = FOTOS / f"{stamm} ({secrets.token_hex(3)}){end}"
+        if not p.exists():
+            return p
 
 
 # ---------- QR-Code (ohne Internet, nach ISO 18004; Byte-Modus, Fehlerkorrektur M) ----------
@@ -1326,6 +1336,7 @@ class Handler(BaseHTTPRequestHandler):
         STATUS["letztes"] = time.time()
         angekuendigt = self.headers.get("Content-Length") or "chunked"
         log(f"Empfang beginnt von {self.client_address[0]} ({angekuendigt} Bytes angekündigt)")
+        start = time.time()
         teil = APP / f"empfang-{threading.get_ident()}-{secrets.token_hex(4)}.teil"
         try:
             h = hashlib.sha256()
@@ -1375,7 +1386,7 @@ class Handler(BaseHTTPRequestHandler):
                     _zaehler["zeit"] = 0.0              # Anzahl neu zählen
                     neu = True
             if neu:
-                log(f"gespeichert: {ziel.name} ({groesse // 1024} KB)")
+                log(f"gespeichert: {ziel.name} ({groesse // 1024} KB, {time.time() - start:.1f} s)")
             return self.text(200, "ja")
         except Exception as e:
             log(f"Fehler beim Empfang: {e!r}")
